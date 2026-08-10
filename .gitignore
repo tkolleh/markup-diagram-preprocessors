@@ -3,6 +3,10 @@
 .bsp/
 .bloop/
 
+# Pre-built Scala Native binaries (machine/arch-specific; rebuild via
+# `scala-cli --power package <script>.sc --native -f -o <name>-bin`)
+*-preprocessor/*-bin
+
 # Metals / IDE state
 .metals/
 .idea/

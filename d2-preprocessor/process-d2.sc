@@ -1,17 +1,26 @@
 #!/bin/sh
-# This wrapper finds scala-cli in common locations and executes the script
-# It handles the "No such file or directory" error in GUI apps like Marked 2
+# This wrapper finds scala-cli/the compiled binary in common locations and
+# executes them. It handles the "No such file or directory" error in GUI
+# apps like Marked 2, which launch with a bare/empty PATH.
 #
 # Add common install locations to PATH
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
 
+# Prefer the pre-built native binary (built via `scala-cli --power package
+# --native`) — it starts in ~ms versus ~1s for scala-cli's compile/dispatch
+# overhead. Fall back to interpreting this script directly so `./process-d2.sc`
+# still works with zero setup if the binary hasn't been built yet.
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$BIN_DIR/process-d2-bin" ]; then
+  exec "$BIN_DIR/process-d2-bin" "$@"
+fi
 exec scala-cli --power shebang "$0" "$@"
 !#
 //> using scala "2.13.18"
-//> using jvm "corretto:21"
-//> using platform "jvm"
-//> using dep "com.lihaoyi::mainargs:0.7.6"
-//> using dep "com.lihaoyi::os-lib:0.11.3"
+//> using platform "scala-native"
+//> using nativeVersion "0.5.12"
+//> using dep "com.lihaoyi:mainargs_native0.5_2.13:0.7.6"
+//> using dep "com.lihaoyi:os-lib_native0.5_2.13:0.11.3"
 
 import mainargs.{arg, ParserForClass, Flag}
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
@@ -28,7 +37,11 @@ case class Config(
   @arg(short = 'f', doc = "Markup format: md (default) or adoc")
   format: String = "md",
   @arg(short = 'v', doc = "Verbose mode")
-  verbose: Flag = Flag()
+  verbose: Flag = Flag(),
+  @arg(short = 'r', doc = "Path to the rg executable (default: rg on PATH)")
+  rgPath: String = "rg",
+  @arg(name = "d2-path", short = 'D', doc = "Path to the d2 executable (default: d2 on PATH)")
+  d2Path: String = "d2"
 )
 
 // A fence spec describes how to locate one kind of diagram block in one markup
@@ -50,8 +63,8 @@ def fenceSpecs(format: String): List[FenceSpec] = format match {
   )
 }
 
-def findBlocks(filePath: String, spec: FenceSpec, verbose: Boolean): List[D2CodeBlock] = {
-  val cmd = Seq("rg", "--multiline", "--json", spec.detectRegex, filePath)
+def findBlocks(filePath: String, spec: FenceSpec, verbose: Boolean, rgPath: String): List[D2CodeBlock] = {
+  val cmd = Seq(rgPath, "--multiline", "--json", spec.detectRegex, filePath)
 
   if (verbose) System.err.println(s"Running: ${cmd.mkString(" ")}")
 
@@ -64,6 +77,10 @@ def findBlocks(filePath: String, spec: FenceSpec, verbose: Boolean): List[D2Code
   }.recover {
     // exit code 1 means no matches — not an error
     case _: RuntimeException => 1
+    // rg binary itself couldn't be launched (e.g. bad --rg-path) — degrade like "no matches"
+    case _: java.io.IOException =>
+      if (verbose) System.err.println(s"ripgrep not found at '$rgPath'")
+      1
   }.getOrElse(-1)
 
   if (exitCode < 0) {
@@ -107,14 +124,14 @@ def findBlocks(filePath: String, spec: FenceSpec, verbose: Boolean): List[D2Code
   blocks
 }
 
-def renderD2ToString(code: String, verbose: Boolean = false): String = {
+def renderD2ToString(code: String, verbose: Boolean = false, d2Path: String = "d2"): String = {
   val stdoutBytes = new ByteArrayOutputStream()
   val stderrBytes = new ByteArrayOutputStream()
 
   // Using a Managed approach for the Input Stream
   val result = Using(new ByteArrayInputStream(code.getBytes(StandardCharsets.UTF_8))) { is =>
     // 'd2 - -' reads from stdin, writes to stdout
-    val cmd = Seq("d2", "-", "-")
+    val cmd = Seq(d2Path, "-", "-")
     val io = new ProcessIO(
       in => {
         val buffer = new Array[Byte](4096)
@@ -142,18 +159,26 @@ def renderD2ToString(code: String, verbose: Boolean = false): String = {
       }
     )
 
-    val process = Process(cmd).run(io)
-    val exitCode = process.exitValue()
+    // Process(...).run() can throw IOException before any exit code exists
+    // (e.g. a bad --d2-path) — route it through the same red-div degrade path.
+    Try {
+      val process = Process(cmd).run(io)
+      val exitCode = process.exitValue()
 
-    if (verbose) System.err.println(s"D2 process exit code: $exitCode")
+      if (verbose) System.err.println(s"D2 process exit code: $exitCode")
 
-    if (exitCode == 0) {
-      new String(stdoutBytes.toByteArray(), StandardCharsets.UTF_8)
-    } else {
-      val errorMsg = new String(stderrBytes.toByteArray(), StandardCharsets.UTF_8)
-      if (verbose) System.err.println(s"D2 Error: $errorMsg")
-      s"<div style='border: 1px solid red; padding: 10px; color: #a00;'><strong>D2 Error:</strong><pre>$errorMsg</pre></div>"
-    }
+      if (exitCode == 0) {
+        new String(stdoutBytes.toByteArray(), StandardCharsets.UTF_8)
+      } else {
+        val errorMsg = new String(stderrBytes.toByteArray(), StandardCharsets.UTF_8)
+        if (verbose) System.err.println(s"D2 Error: $errorMsg")
+        s"<div style='border: 1px solid red; padding: 10px; color: #a00;'><strong>D2 Error:</strong><pre>$errorMsg</pre></div>"
+      }
+    }.recover {
+      case e: java.io.IOException =>
+        if (verbose) System.err.println(s"D2 process launch failed: ${e.getMessage}")
+        s"<div style='border: 1px solid red; padding: 10px; color: #a00;'><strong>D2 Error:</strong><pre>${e.getMessage}</pre></div>"
+    }.get
   }
 
   // Ensure we handle the Try result and return the string
@@ -182,14 +207,14 @@ val inputPath = config.inputFile match {
 
 val input  = os.read(os.Path(inputPath))
 val specs  = fenceSpecs(config.format)
-val blocks = specs.flatMap(spec => findBlocks(inputPath, spec, config.verbose.value))
+val blocks = specs.flatMap(spec => findBlocks(inputPath, spec, config.verbose.value, config.rgPath))
 
 // Replace in reverse offset order so earlier positions stay valid as we mutate
 val processed = blocks.sortBy(-_.absoluteOffset).foldLeft(input) { (text, block) =>
   if (config.verbose.value)
     System.err.println(s"Processing D2 block at line ${block.lineNumber} (${block.content.length} chars)")
 
-  val svgContent = renderD2ToString(block.content, config.verbose.value)
+  val svgContent = renderD2ToString(block.content, config.verbose.value, config.d2Path)
 
   val core =
     s"""<div class="d2-diagram" style="margin: 2em 0; display: flex; justify-content: center;">
