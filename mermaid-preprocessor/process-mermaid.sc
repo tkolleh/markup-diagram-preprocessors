@@ -1,17 +1,27 @@
 #!/bin/sh
-# This wrapper finds scala-cli in common locations and executes the script
-# It handles the "No such file or directory" error in GUI apps like Marked 2
+# This wrapper finds scala-cli/the compiled binary in common locations and
+# executes them. It handles the "No such file or directory" error in GUI
+# apps like Marked 2, which launch with a bare/empty PATH.
 #
 # Add common install locations to PATH
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
 
+# Prefer the pre-built native binary (built via `scala-cli --power package
+# --native`) — it starts in ~ms versus ~1s for scala-cli's compile/dispatch
+# overhead. Fall back to interpreting this script directly so
+# `./process-mermaid.sc` still works with zero setup if the binary hasn't
+# been built yet.
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$BIN_DIR/process-mermaid-bin" ]; then
+  exec "$BIN_DIR/process-mermaid-bin" "$@"
+fi
 exec scala-cli --power shebang "$0" "$@"
 !#
 //> using scala "2.13.18"
-//> using jvm "corretto:21"
-//> using platform "jvm"
-//> using dep "com.lihaoyi::mainargs:0.7.6"
-//> using dep "com.lihaoyi::os-lib:0.11.3"
+//> using platform "scala-native"
+//> using nativeVersion "0.5.12"
+//> using dep "com.lihaoyi:mainargs_native0.5_2.13:0.7.6"
+//> using dep "com.lihaoyi:os-lib_native0.5_2.13:0.11.3"
 
 import mainargs.{arg, ParserForClass, Flag}
 import java.nio.charset.StandardCharsets
@@ -27,7 +37,11 @@ case class Config(
   @arg(short = 'f', doc = "Markup format: md (default) or adoc")
   format: String = "md",
   @arg(short = 'v', doc = "Verbose mode")
-  verbose: Flag = Flag()
+  verbose: Flag = Flag(),
+  @arg(short = 'r', doc = "Path to the rg (ripgrep) binary (default: rg)")
+  rgPath: String = "rg",
+  @arg(short = 'M', doc = "Path to the mmdc (mermaid-cli) binary (default: mmdc)")
+  mmdcPath: String = "mmdc"
 )
 
 // A fence spec describes how to locate one kind of diagram block in one markup
@@ -53,9 +67,9 @@ def fenceSpecs(format: String): List[FenceSpec] = format match {
   )
 }
 
-def findMermaidBlocks(filePath: String, spec: FenceSpec, verbose: Boolean): List[MermaidCodeBlock] = {
+def findMermaidBlocks(filePath: String, spec: FenceSpec, verbose: Boolean, rgPath: String): List[MermaidCodeBlock] = {
   val cmd = Seq(
-    "rg",
+    rgPath,
     "--multiline",
     "--json",
     spec.detectRegex,
@@ -73,6 +87,8 @@ def findMermaidBlocks(filePath: String, spec: FenceSpec, verbose: Boolean): List
   }.recover {
     // exit code 1 means no matches — not an error
     case _: RuntimeException => 1
+    // binary not found (e.g. bad --rg-path) — degrade like "no matches" rather than crash
+    case _: java.io.IOException => 1
   }.getOrElse(-1)
 
   if (exitCode < 0) {
@@ -124,7 +140,7 @@ def sanitizeSvg(svgContent: String): String = {
   noScripts.trim
 }
 
-def renderMermaidToString(code: String, verbose: Boolean = false): String = {
+def renderMermaidToString(code: String, verbose: Boolean = false, mmdcPath: String = "mmdc"): String = {
   val tmpDir    = Files.createTempDirectory("mermaid-").toFile
   val inputFile = new java.io.File(tmpDir, "diagram.mmd")
   val outputFile = new java.io.File(tmpDir, "diagram.svg")
@@ -133,7 +149,7 @@ def renderMermaidToString(code: String, verbose: Boolean = false): String = {
     os.write(os.Path(inputFile.getAbsolutePath), code)
 
     val cmd = Seq(
-      "mmdc",
+      mmdcPath,
       "-i", inputFile.getAbsolutePath,
       "-o", outputFile.getAbsolutePath,
       "-t", "neutral",
@@ -149,7 +165,13 @@ def renderMermaidToString(code: String, verbose: Boolean = false): String = {
       err => stderrBuf.append(err).append("\n")
     )
 
-    val exitCode = Process(cmd).!(logger)
+    // Process(cmd).! throws IOException before exitCode exists if the binary is missing;
+    // fold that into the same exit-code-driven error path used for nonzero exits below.
+    val exitCode = Try(Process(cmd).!(logger)).recover {
+      case e: java.io.IOException =>
+        stderrBuf.append(s"mmdc binary not found at '$mmdcPath': ${e.getMessage}").append("\n")
+        -1
+    }.get
 
     if (verbose) System.err.println(s"mmdc exit code: $exitCode")
 
@@ -191,14 +213,14 @@ val inputPath = config.inputFile match {
 
 val input         = os.read(os.Path(inputPath))
 val specs         = fenceSpecs(config.format)
-val mermaidBlocks = specs.flatMap(spec => findMermaidBlocks(inputPath, spec, config.verbose.value))
+val mermaidBlocks = specs.flatMap(spec => findMermaidBlocks(inputPath, spec, config.verbose.value, config.rgPath))
 
 // Replace in reverse offset order so earlier positions stay valid as we mutate
 val processed = mermaidBlocks.sortBy(-_.absoluteOffset).foldLeft(input) { (text, block) =>
   if (config.verbose.value)
     System.err.println(s"Processing mermaid block at line ${block.lineNumber} (${block.content.length} chars)")
 
-  val svgContent = renderMermaidToString(block.content, config.verbose.value)
+  val svgContent = renderMermaidToString(block.content, config.verbose.value, config.mmdcPath)
 
   val core =
     s"""<div class="mermaid-diagram" style="margin: 2em 0; display: flex; justify-content: center;">
