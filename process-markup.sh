@@ -4,16 +4,27 @@
 # preprocessor in sequence. Supports Markdown and AsciiDoc.
 #
 # Usage: process-markup.sh [-i input] [-o output] [-f md|adoc] [-v]
+#        [-r rg-path] [-d d2-path] [-M mmdc-path]
 #   -i  Input markup file (default: stdin)
 #   -o  Output file (default: stdout)
 #   -f  Markup format: md (default) or adoc (forwarded to both child preprocessors)
 #   -v  Verbose mode (forwarded to both child preprocessors)
+#   -r  Path to the rg executable (default: /opt/homebrew/bin/rg)
+#   -d  Path to the d2 executable (default: /opt/homebrew/bin/d2)
+#   -M  Path to the mmdc executable (default: /opt/homebrew/bin/mmdc)
 #
 # Preprocessors (resolved relative to this script):
 #   d2-preprocessor/process-d2.sc
 #   mermaid-preprocessor/process-mermaid.sc
 
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
+
+# Hardcoded rather than PATH-probed (e.g. `command -v`) so GUI-launched runs
+# (Marked 2's bare launchd env) resolve deterministically without depending
+# on this wrapper's own PATH export above finding the same binaries.
+RG_PATH="/opt/homebrew/bin/rg"
+D2_PATH="/opt/homebrew/bin/d2"
+MMDC_PATH="/opt/homebrew/bin/mmdc"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 D2_SCRIPT="$SCRIPT_DIR/d2-preprocessor/process-d2.sc"
@@ -40,6 +51,9 @@ while [ $# -gt 0 ]; do
     -o) OUTPUT_FILE="$2"; shift 2 ;;
     -f) FORMAT="$2"; shift 2 ;;
     -v) VERBOSE="-v"; shift ;;
+    -r) RG_PATH="$2"; shift 2 ;;
+    -d) D2_PATH="$2"; shift 2 ;;
+    -M) MMDC_PATH="$2"; shift 2 ;;
     *)  shift ;;
   esac
 done
@@ -62,9 +76,9 @@ if [ -n "$VERBOSE" ]; then
 fi
 
 if [ -n "$INPUT_FILE" ]; then
-  scala-cli --power shebang "$D2_SCRIPT" -i "$INPUT_FILE" -o "$TMP_FILE" -f "$FORMAT" $VERBOSE
+  "$D2_SCRIPT" -i "$INPUT_FILE" -o "$TMP_FILE" -f "$FORMAT" $VERBOSE --rg-path "$RG_PATH" --d2-path "$D2_PATH"
 else
-  scala-cli --power shebang "$D2_SCRIPT" -o "$TMP_FILE" -f "$FORMAT" $VERBOSE
+  "$D2_SCRIPT" -o "$TMP_FILE" -f "$FORMAT" $VERBOSE --rg-path "$RG_PATH" --d2-path "$D2_PATH"
 fi
 
 D2_EXIT=$?
@@ -79,9 +93,9 @@ if [ -n "$VERBOSE" ]; then
 fi
 
 if [ -n "$OUTPUT_FILE" ]; then
-  scala-cli --power shebang "$MERMAID_SCRIPT" -i "$TMP_FILE" -o "$OUTPUT_FILE" -f "$FORMAT" $VERBOSE
+  "$MERMAID_SCRIPT" -i "$TMP_FILE" -o "$OUTPUT_FILE" -f "$FORMAT" $VERBOSE --rg-path "$RG_PATH" --mmdc-path "$MMDC_PATH"
 else
-  scala-cli --power shebang "$MERMAID_SCRIPT" -i "$TMP_FILE" -f "$FORMAT" $VERBOSE
+  "$MERMAID_SCRIPT" -i "$TMP_FILE" -f "$FORMAT" $VERBOSE --rg-path "$RG_PATH" --mmdc-path "$MMDC_PATH"
 fi
 
 MERMAID_EXIT=$?

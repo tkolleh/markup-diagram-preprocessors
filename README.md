@@ -50,6 +50,11 @@ brew install scala-cli d2 ripgrep
 npm install -g @mermaid-js/mermaid-cli
 ```
 
+No build step is required to run either script — `scala-cli --power shebang`
+compiles and runs the `.sc` source directly on first invocation (cached after
+that). See [Native binaries](#native-binaries-optional) below for an optional
+one-time build that removes that dispatch overhead.
+
 ## Usage
 
 Run the full pipeline (D2 then Mermaid):
@@ -114,6 +119,34 @@ gracefully. It covers both formats, both AsciiDoc fence forms, cross-engine
 isolation, and the passthrough invariant (a document with no diagram blocks
 emerges byte-for-byte unchanged). It exits non-zero if any assertion fails or a
 renderer is missing.
+
+## Native binaries (optional)
+
+Both `.sc` scripts target `platform "scala-native"` and can be compiled ahead
+of time into standalone binaries. This drops per-invocation latency from
+roughly the JVM's ~500ms `scala-cli --power shebang` dispatch to ~50ms —
+worthwhile for interactive use in Marked 2, since it re-invokes the pipeline
+on every keystroke-driven preview refresh.
+
+```sh
+scala-cli --power package d2-preprocessor/process-d2.sc \
+  --native -f -o d2-preprocessor/process-d2-bin
+scala-cli --power package mermaid-preprocessor/process-mermaid.sc \
+  --native -f -o mermaid-preprocessor/process-mermaid-bin
+```
+
+Each script's shebang wrapper prefers its sibling `*-bin` binary if present
+next to the script, falling back to `scala-cli --power shebang` otherwise —
+so building is optional and `process-markup.sh` picks up whichever mode each
+script is in transparently. Binaries are machine/architecture-specific and are
+`.gitignore`d (`*-preprocessor/*-bin`); rebuild after pulling changes or
+switching machines.
+
+**The wrapper does not detect staleness** — if you edit a script's Scala
+source without rebuilding its binary, the wrapper keeps running the old
+binary silently. Rebuild after every source change, or delete the `*-bin`
+file to fall back to `scala-cli --power shebang` (always current, just
+slower).
 
 ## Use with Marked 2
 

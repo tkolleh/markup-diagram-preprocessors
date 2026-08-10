@@ -100,6 +100,16 @@ echo "== Guard: invalid format fails fast =="
 "$ORCH" -i "$FIXTURES/no-diagrams.md" -f rst >/dev/null 2>&1
 assert_eq "invalid format exits non-zero"     1 "$?"
 
+echo "== process-markdown.sh: Markdown to HTML fragment =="
+if command -v pandoc >/dev/null 2>&1; then
+  "$ROOT_DIR/process-markdown.sh" < "$FIXTURES/markdown-mixed.md" > "$TMP/md-html.html" 2>/dev/null
+  assert_eq "exit code"            0 "$?"
+  assert_eq "no html wrapper"      0 "$(count '<html' "$TMP/md-html.html")"
+  assert_eq "svg present"          1 "$([ "$(count '<svg' "$TMP/md-html.html")" -ge 1 ] && echo 1 || echo 0)"
+else
+  printf '  SKIP pandoc not on PATH\n'
+fi
+
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"
 [ "$FAIL" -eq 0 ]
